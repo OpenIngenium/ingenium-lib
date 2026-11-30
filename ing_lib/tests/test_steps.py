@@ -878,3 +878,56 @@ def test_prior_value_preserves_falsey_values():
     assert steps.get_telem_prior_value(input_dict, "A") == 0
     assert steps.get_telem_prior_value(input_dict, "B") is False
     assert steps.get_telem_prior_value(input_dict, "C") is None
+
+
+DOY_START = "2026-272T18:49:45"
+DOY_END = "2026-272T19:04:45"
+UTC_START = datetime(2026, 9, 29, 18, 49, 45, tzinfo=timezone.utc)
+UTC_END = datetime(2026, 9, 29, 19, 4, 45, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "start_time, end_time, timeout, expected",
+    [
+        (DOY_START, DOY_END, None, (UTC_START, UTC_END)),
+        (DOY_START, None, 900, (UTC_START, UTC_END)),
+        (None, DOY_END, 900, (UTC_START, UTC_END)),
+        ("2026-272T18:49:45.500", None, 1, (
+            datetime(2026, 9, 29, 18, 49, 45, 500000, tzinfo=timezone.utc),
+            datetime(2026, 9, 29, 18, 49, 46, 500000, tzinfo=timezone.utc),
+        )),
+        ("", DOY_END, 900, (UTC_START, UTC_END)),
+        (DOY_START, "", 900, (UTC_START, UTC_END)),
+    ],
+)
+def test_resolve_time_window(start_time, end_time, timeout, expected):
+    query_start, query_end = steps.resolve_time_window(start_time, end_time, timeout)
+    assert (query_start, query_end) == expected
+    assert query_start.tzinfo is timezone.utc
+    assert query_end.tzinfo is timezone.utc
+
+
+@pytest.mark.parametrize(
+    "start_time, end_time, timeout",
+    [
+        (None, None, None),
+        (DOY_START, None, None),
+        (None, DOY_END, None),
+        (None, None, 60),
+        ("", DOY_END, None),
+        (DOY_START, DOY_END, 60),
+        (DOY_END, DOY_START, None),
+        (DOY_START, DOY_START, None),
+        (DOY_START, None, 0),
+        (DOY_START, None, -5),
+        (None, DOY_END, -5),
+        ("not a time", DOY_END, None),
+        ("2026-09-29T18:49:45Z", DOY_END, None),
+        ("2026-272 18:49:45", None, 60),
+        (DOY_START, None, "abc"),
+        (DOY_START, None, ""),
+    ],
+)
+def test_resolve_time_window_rejects_invalid_inputs(start_time, end_time, timeout):
+    with pytest.raises(steps.InputError):
+        steps.resolve_time_window(start_time, end_time, timeout)

@@ -42,6 +42,9 @@ class ReturnOn(str, Enum):
 # The amount of time in seconds the library will query after the query window
 _TELEMETRY_QUERY_MARGIN = 5
 
+# Day-of-year time formats used by Ingenium TIME inputs (e.g. 2026-272T18:49:45)
+_DOY_TIME_FORMATS = ('%Y-%jT%H:%M:%S.%f', '%Y-%jT%H:%M:%S')
+
 #################################################### Functions ####################################################
 
 def apply_bit_mask(input_value, bit_mask, bit_op):
@@ -308,6 +311,100 @@ def confirm_numeric(value):
         return True
     except (ValueError, TypeError):
         return False
+
+
+def _parse_doy_time(value):
+    """
+    Parse a DOY-format time string ('YYYY-DDDTHH:MM:SS[.fff]') to an aware
+    UTC datetime.
+
+    Parameters
+    ----------
+    value: str
+        DOY-format time string (e.g. '2026-272T18:49:45')
+
+    Returns
+    -------
+    datetime
+        Aware UTC datetime
+
+    Raises
+    ------
+    InputError
+        If the value cannot be parsed as a DOY-format time
+    """
+    for fmt in _DOY_TIME_FORMATS:
+        try:
+            return datetime.strptime(str(value), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    raise InputError(
+        f"Unable to parse time: {value!r} - expected DOY format (e.g. 2026-272T18:49:45)"
+    )
+
+
+def resolve_time_window(start_time=None, end_time=None, timeout=None):
+    """
+    Resolve a (start, end) UTC datetime pair from exactly two of
+    start_time / end_time / timeout.
+
+    Parameters
+    ----------
+    start_time: str
+        Window start as a DOY-format string ('YYYY-DDDTHH:MM:SS[.fff]'), UTC
+    end_time: str
+        Window end as a DOY-format string ('YYYY-DDDTHH:MM:SS[.fff]'), UTC
+    timeout: int
+        Window duration in seconds, applied as:
+            start_time + timeout -> end_time
+            end_time   - timeout -> start_time
+
+    Returns
+    -------
+    (query_start, query_end): tuple of datetime
+        The resolved window bounds as aware UTC datetimes
+
+    Raises
+    ------
+    InputError
+        If other than exactly two of the three arguments are provided (None
+        and '' count as not provided), if a time string is not in DOY
+        format, if timeout is not an int number of seconds, or if the
+        resolved start is not before the end.
+    """
+    provided = {name: value for name, value in
+                (('start_time', start_time), ('end_time', end_time), ('timeout', timeout))
+                if value is not None and value != ''}
+
+    if len(provided) != 2:
+        given = ', '.join(f'{name}={value!r}' for name, value in provided.items()) or 'none'
+        raise InputError(
+            f'resolve_time_window requires exactly two of start_time/end_time/timeout '
+            f'(received: {given})'
+        )
+
+    if 'timeout' in provided:
+        try:
+            timeout = int(provided['timeout'])
+        except (TypeError, ValueError) as e:
+            raise InputError(
+                f'timeout must be an int number of seconds: {provided["timeout"]!r}'
+            ) from e
+
+    query_start = _parse_doy_time(provided['start_time']) if 'start_time' in provided else None
+    query_end = _parse_doy_time(provided['end_time']) if 'end_time' in provided else None
+
+    if query_start is None:
+        query_start = query_end - timedelta(seconds=timeout)
+    elif query_end is None:
+        query_end = query_start + timedelta(seconds=timeout)
+
+    if not query_start < query_end:
+        raise InputError(
+            f'resolved start_time: {query_start} must be before end_time: {query_end}'
+        )
+
+    return query_start, query_end
 
 
 def verify_wait_telemetry(query: list, telemetry_query_func: callable, start_time: datetime = None, timeout: int = 60, lookback: int = 0) -> Iterator[dict]:
@@ -678,6 +775,7 @@ def get_telem_prior_value(input_dict, telem_name):
 
     logger.info(f'No prior value found for telemetry: {telem_name}')
     return None
+
 
 def get_input_output_paths(error_msg):
     '''
