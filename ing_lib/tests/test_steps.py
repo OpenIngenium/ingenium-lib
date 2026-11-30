@@ -880,6 +880,36 @@ def test_prior_value_preserves_falsey_values():
     assert steps.get_telem_prior_value(input_dict, "C") is None
 
 
+@pytest.mark.parametrize("input_value, field, expected", [
+    ("CMD-1234,CHANNEL_A", "id", "CMD-1234"),
+    ("CMD-1234,CHANNEL_A", "name", "CHANNEL_A"),
+    (",CHANNEL_NAME", "name", "CHANNEL_NAME"),
+    (" CMD-1234 , CHANNEL_A ", "id", "CMD-1234"),
+    (" CMD-1234 , CHANNEL_A ", "name", "CHANNEL_A"),
+])
+def test_parse_telem_input_returns_requested_field(input_value, field, expected):
+    assert steps.parse_telem_input(input_value, field) == expected
+
+
+@pytest.mark.parametrize("input_value, field", [
+    (",CHANNEL_NAME", "id"),
+    ("CMD-1234,", "name"),
+    (",", "id"),
+    (",", "name"),
+    ("NO_COMMA", "id"),
+    ("a,b,c", "id"),
+    ("a,b,c", "name"),
+    ("", "id"),
+    (None, "id"),
+    (123, "name"),
+    ("CMD-1234,CHANNEL_A", "uuid"),
+    ("CMD-1234,CHANNEL_A", ""),
+])
+def test_parse_telem_input_rejects_missing_or_invalid(input_value, field):
+    with pytest.raises(steps.InputError):
+        steps.parse_telem_input(input_value, field)
+
+
 DOY_START = "2026-272T18:49:45"
 DOY_END = "2026-272T19:04:45"
 UTC_START = datetime(2026, 9, 29, 18, 49, 45, tzinfo=timezone.utc)

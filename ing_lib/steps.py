@@ -777,6 +777,57 @@ def get_telem_prior_value(input_dict, telem_name):
     return None
 
 
+def parse_telem_input(input_value, field):
+    """
+    Parse an Ingenium telemetry special input and return the requested component.
+
+    Ingenium supplies flight and sim telemetry special inputs to custom
+    scripts as a comma-delimited string in the form ``'uuid,name'``.
+
+    Parameters
+    ----------
+    input_value: str
+        The raw special input value in the form ``'uuid,name'``
+    field: str
+        Which component to return: 'id' (the telemetry uuid) or
+        'name' (the channel name)
+
+    Returns
+    -------
+    str
+        The requested component
+
+    Raises
+    ------
+    InputError
+        If input_value is not a two-field comma-delimited string, if the
+        requested field is not present, or if field is not 'id' or 'name'
+    """
+    if field not in ('id', 'name'):
+        msg = f'Invalid field requested: {field}. Allowable values: id, name.'
+        logger.error(msg)
+        raise InputError(msg)
+
+    if not isinstance(input_value, str):
+        msg = f'Telemetry input must be a comma-delimited string: {input_value}'
+        logger.error(msg)
+        raise InputError(msg)
+
+    components = [value.strip() for value in input_value.split(',')]
+    if len(components) != 2:
+        msg = f'Telemetry input must contain two comma-delimited fields (uuid,name): {input_value}'
+        logger.error(msg)
+        raise InputError(msg)
+
+    requested = components[0] if field == 'id' else components[1]
+    if not requested:
+        msg = f'Telemetry input does not contain a {field}: {input_value}'
+        logger.error(msg)
+        raise InputError(msg)
+
+    return requested
+
+
 def get_input_output_paths(error_msg):
     '''
     Get absolute paths of input and output files from command line arguments.
