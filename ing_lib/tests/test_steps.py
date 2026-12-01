@@ -961,3 +961,196 @@ def test_resolve_time_window(start_time, end_time, timeout, expected):
 def test_resolve_time_window_rejects_invalid_inputs(start_time, end_time, timeout):
     with pytest.raises(steps.InputError):
         steps.resolve_time_window(start_time, end_time, timeout)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("12.5", 12.5),
+    ("-3", -3.0),
+    (7, 7.0),
+    (2.5, 2.5),
+    ("abc", "abc"),
+    ("", ""),
+    (None, None),
+    ("12.5.1", "12.5.1"),
+])
+def test_coerce_numeric(value, expected):
+    assert steps.coerce_numeric(value) == expected
+
+
+def _make_input_dict(entries=None, **extra):
+    input_dict = {
+        'states': {'channel_variables': {'CMD-1234': 42}},
+        'inputs': {},
+        'entries': entries if entries is not None else [],
+    }
+    input_dict.update(extra)
+    return input_dict
+
+
+def test_init_output_dict_marks_entries_pending():
+    input_dict = _make_input_dict([{'entry_inputs': {}}, {'entry_inputs': {}}])
+
+    output_dict = steps.init_output_dict(input_dict)
+
+    assert output_dict['custom_script_status'] == 'PENDING'
+    assert [e['verification_status'] for e in output_dict['entries']] == ['PENDING'] * 2
+    assert [e['entry_outputs'] for e in output_dict['entries']] == [{}, {}]
+
+
+def test_init_output_dict_states_base_structure_ignores_input_content():
+    input_dict = _make_input_dict()
+
+    output_dict = steps.init_output_dict(input_dict)
+
+    assert output_dict['states'] == {
+        'variables': {},
+        'channel_variables': {},
+        'manual_input_variables': {},
+        'mil_1553_variables': {},
+    }
+    # Input state content is not carried into the output skeleton
+    assert output_dict['states']['channel_variables'] == {}
+
+
+def test_init_output_dict_copies_entry_outputs_per_entry():
+    input_dict = _make_input_dict([{'entry_inputs': {}}, {'entry_inputs': {}}])
+
+    output_dict = steps.init_output_dict(
+        input_dict, entry_outputs={'count': 0})
+
+    first, second = output_dict['entries']
+    assert first['entry_outputs'] == {'count': 0}
+    first['entry_outputs']['count'] = 99
+    assert second['entry_outputs'] == {'count': 0}
+
+
+def test_init_output_dict_includes_outputs_when_given():
+    output_dict = steps.init_output_dict(
+        _make_input_dict(), outputs={'query_start': ''})
+
+    assert output_dict['outputs'] == {'query_start': ''}
+    assert 'outputs' not in steps.init_output_dict(_make_input_dict())
+
+
+def test_init_output_dict_missing_entries_defaults_to_empty():
+    output_dict = steps.init_output_dict({'inputs': {}})
+
+    assert output_dict['entries'] == []
+
+
+@pytest.mark.parametrize("statuses, expected", [
+    (['PASS', 'PASS'], 'PASS'),
+    (['PASS', 'FAIL'], 'FAIL'),
+    (['FAIL', 'ERROR'], 'ERROR'),
+    (['PASS', 'ERROR'], 'ERROR'),
+    (['PENDING'], 'PASS'),
+    ([], 'PASS'),
+])
+def test_aggregate_verification_status_precedence(statuses, expected):
+    entries = [{'verification_status': s} for s in statuses]
+    assert steps.aggregate_verification_status(entries) == expected
+
+
+def test_abort_script_writes_error_output_and_exits():
+    output_dict = {'custom_script_status': 'PENDING', 'entries': []}
+
+    with patch.object(steps, 'write_output_file') as write_mock, \
+            pytest.raises(SystemExit) as excinfo:
+        steps.abort_script(output_dict, '/tmp/out.json', 'boom')
+
+    assert excinfo.value.code == -1
+    assert output_dict['custom_script_status'] == 'ERROR'
+    assert output_dict['output_summary'] == 'boom'
+    write_mock.assert_called_once_with(output_dict, '/tmp/out.json')
+
+
+def _telem_req(telem_id='E-0001', dn_eu='EU', datapath='dp1'):
+    return {'datapath': datapath, 'telem_id': telem_id, 'dn_eu': dn_eu}
+
+
+def _telem_row(channel_id='E-0001', ert='2026-229T22:00:10.000', dn='1.0',
+               eu='10.0', **extra):
+    row = {'channel_id': channel_id, 'dn': dn, 'eu': eu,
+           'ert': ert, 'scet': ert, 'sclk': '900.5'}
+    row.update(extra)
+    return row
+
+
+def _event_req(key, event_name='EVT_A', datapath='dp1'):
+    return {'datapath': datapath, 'event_name': event_name, 'key': key}
+
+
+def _event_row(name='EVT_A', ert='2026-229T22:05:00.000', message='msg'):
+    return {'name': name, 'message': message,
+            'ert': ert, 'scet': ert, 'sclk': '900.5'}
+
+
+def test_build_telem_series_horizontal_channel_series():
+    rows = [_telem_row(ert='2026-229T22:00:10.000', eu='28.1'),
+            _telem_row(ert='2026-229T22:00:20.000', eu='28.4')]
+
+    series = steps.build_telem_series(
+        [_telem_req()], {'dp1': rows}, [], {}, 'ERT')
+
+    telem = series['telem_series']
+    assert telem['timetype'] == 'ERT'
+    assert telem['series'] == [{
+        'name': 'E-0001', 'series_type': 'HORIZONTAL',
+        'data': [('2026-229T22:00:10.000', 28.1),
+                 ('2026-229T22:00:20.000', 28.4)],
+        'color': steps.SERIES_COLOR_PALETTE[0],
+    }]
+
+
+def test_build_telem_series_dn_eu_disambiguation():
+    rows = [_telem_row(dn='7', eu='28.0')]
+    requests = [_telem_req(dn_eu='DN'), _telem_req(dn_eu='EU')]
+
+    series = steps.build_telem_series(requests, {'dp1': rows}, [], {}, 'ERT')
+
+    names = {s['name'] for s in series['telem_series']['series']}
+    assert names == {'E-0001 (DN)', 'E-0001 (EU)'}
+
+
+def test_build_telem_series_vertical_event_series():
+    key = ('dp1', None, 'PWR_WARN', None, None)
+    events = [_event_row(name='PWR_WARN', message='undervolt')]
+
+    series = steps.build_telem_series(
+        [], {}, [_event_req(key, event_name='PWR_WARN')],
+        {key: events}, 'ERT')
+
+    ev = series['telem_series']['series'][0]
+    assert ev['series_type'] == 'VERTICAL'
+    assert ev['name'] == 'PWR_WARN'
+    assert ev['data'] == [('2026-229T22:05:00.000', 'undervolt')]
+
+
+def test_build_telem_series_numeric_time_and_sorting():
+    rows = [_telem_row(sclk='910.0'), _telem_row(sclk='900.5')]
+
+    series = steps.build_telem_series([_telem_req()], {'dp1': rows}, [], {}, 'SCLK')
+
+    data = series['telem_series']['series'][0]['data']
+    assert [x for x, _ in data] == [900.5, 910.0]
+
+
+def test_build_telem_series_skips_rows_without_time():
+    rows = [_telem_row(ert=None), _telem_row(ert=''),
+            _telem_row(ert='2026-229T22:00:10.000')]
+
+    series = steps.build_telem_series([_telem_req()], {'dp1': rows}, [], {}, 'ERT')
+
+    data = series['telem_series']['series'][0]['data']
+    assert len(data) == 1
+
+
+def test_build_telem_series_assigns_palette_colors():
+    requests = [_telem_req(telem_id=f'C-{i:04d}') for i in range(12)]
+
+    series = steps.build_telem_series(requests, {'dp1': []}, [], {}, 'ERT')
+
+    colors = [s['color'] for s in series['telem_series']['series']]
+    assert colors[:10] == steps.SERIES_COLOR_PALETTE
+    assert colors[10] == steps.SERIES_COLOR_PALETTE[0]
+    assert colors[11] == steps.SERIES_COLOR_PALETTE[1]

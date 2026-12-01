@@ -45,6 +45,17 @@ _TELEMETRY_QUERY_MARGIN = 5
 # Day-of-year time formats used by Ingenium TIME inputs (e.g. 2026-272T18:49:45)
 _DOY_TIME_FORMATS = ('%Y-%jT%H:%M:%S.%f', '%Y-%jT%H:%M:%S')
 
+# The fixed base structure of the Ingenium input/output 'states' section
+_STATES_BASE_KEYS = ('variables', 'channel_variables',
+                     'manual_input_variables', 'mil_1553_variables')
+
+# matplotlib tab10 palette (hex; no matplotlib dependency) used when assigning
+# colors to series built for series.json output
+SERIES_COLOR_PALETTE = [
+    '#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
+    '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf',
+]
+
 #################################################### Functions ####################################################
 
 def apply_bit_mask(input_value, bit_mask, bit_op):
@@ -311,6 +322,25 @@ def confirm_numeric(value):
         return True
     except (ValueError, TypeError):
         return False
+
+
+def coerce_numeric(value):
+    """
+    Coerce a value to float when it is numeric; otherwise return it unchanged.
+
+    Parameters
+    ----------
+    value
+        A variable of unknown type
+
+    Returns
+    -------
+    float(value) if numeric, else value
+    """
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return value
 
 
 def _parse_doy_time(value):
@@ -953,3 +983,200 @@ def write_series_file(series_data, output_dir):
         logger.error(msg)
         logger.error(traceback.format_exc())
         raise InputError(msg) from e
+
+
+def init_output_dict(input_dict, outputs=None, entry_outputs=None):
+    """
+    Initialize the custom script output dictionary and entries.
+
+    Deep-copies ``input_dict['entries']``, marks each entry PENDING with
+    ``entry_outputs`` defaults, and builds the output dictionary with the
+    fixed Ingenium ``states`` base structure (``variables``,
+    ``channel_variables``, ``manual_input_variables``,
+    ``mil_1553_variables``) as fresh empty dicts.
+
+    The ``states`` content is not populated from the input - what a step
+    publishes as state is step-specific and should be filled in by the
+    caller (e.g. latest telemetry values under ``channel_variables``).
+
+    Parameters
+    ----------
+    input_dict: dict
+        The full custom script input dictionary
+    outputs: dict
+        Optional top-level 'outputs' defaults to include in the output dict
+    entry_outputs: dict
+        Optional default ``entry_outputs`` applied to each entry (copied
+        per entry so entries do not share a mutable dict)
+
+    Returns
+    -------
+    dict
+        The initialized output dictionary. Entries are accessible via
+        ``output_dict['entries']``; mutating them updates the output.
+    """
+    entries = deepcopy(input_dict.get('entries', []))
+    for entry in entries:
+        entry['verification_status'] = 'PENDING'
+        entry['entry_outputs'] = dict(entry_outputs) if entry_outputs else {}
+
+    output_dict = {
+        'states': {key: {} for key in _STATES_BASE_KEYS},
+        'custom_script_status': 'PENDING',
+        'entries': entries,
+    }
+    if outputs is not None:
+        output_dict['outputs'] = outputs
+
+    return output_dict
+
+
+def aggregate_verification_status(entries):
+    """
+    Aggregate entry verification_status values into a custom_script_status.
+
+    Precedence is ERROR > FAIL > PASS: any ERROR yields 'ERROR', otherwise
+    any FAIL yields 'FAIL', otherwise 'PASS' (including entries still
+    PENDING and an empty entries list).
+
+    Parameters
+    ----------
+    entries: list
+        The list of entries (each with 'verification_status')
+
+    Returns
+    -------
+    str
+        'ERROR', 'FAIL', or 'PASS'
+    """
+    statuses = [entry.get('verification_status') for entry in entries]
+    if 'ERROR' in statuses:
+        return 'ERROR'
+    if 'FAIL' in statuses:
+        return 'FAIL'
+    return 'PASS'
+
+
+def abort_script(output_dict, output_file_abs_path, msg):
+    """
+    Abort a custom script with an ERROR status.
+
+    Logs ``msg`` at error level, records it in ``output_summary``, sets
+    ``custom_script_status`` to 'ERROR', persists the output file, and
+    exits the process. Ingenium treats the script as done once
+    ``custom_script_status`` is no longer 'PENDING'; failing entries are
+    identified in the summary text rather than flagged individually.
+
+    WARNING: This function exits the python process (sys.exit(-1)).
+
+    Parameters
+    ----------
+    output_dict: dict
+        The output dictionary to persist before exiting
+    output_file_abs_path: str
+        Absolute path of the output JSON file
+    msg: str
+        Error message recorded in 'output_summary' and logged
+
+    Returns
+    -------
+    None (does not return)
+    """
+    logger.error(msg)
+    output_dict['output_summary'] = msg
+    output_dict['custom_script_status'] = 'ERROR'
+    write_output_file(output_dict, output_file_abs_path)
+    sys.exit(-1)
+
+
+def build_telem_series(telem_requests, telem_rows_by_datapath,
+                       event_requests, event_results, time_domain):
+    """
+    Build a series.json structure for telemetry and event data:
+
+        {'telem_series': {'timetype': <time_domain>, 'series': [...]}}
+
+    One HORIZONTAL series per requested (telem_id, dn_eu), named by
+    telem_id ('<id> (DN)'/'<id> (EU)' only when the same id is graphed both
+    ways). One VERTICAL series per unique event name, labelled by each
+    record's message.
+
+    Parameters
+    ----------
+    telem_requests: list
+        List of telemetry request dicts: {'datapath', 'telem_id', 'dn_eu'}
+        where dn_eu is 'DN' or 'EU'
+    telem_rows_by_datapath: dict
+        {datapath: [row]} of telemetry query rows. Rows carry 'channel_id',
+        'dn', 'eu', and the time column named by ``time_domain.lower()``
+    event_requests: list
+        List of event request dicts. Each needs 'key' (lookup into
+        ``event_results``) and 'event_name' (fallback series label)
+    event_results: dict
+        {event_request['key']: [row]} of event query rows. Rows carry
+        'name', 'message', and the time column named by
+        ``time_domain.lower()``
+    time_domain: str
+        Time domain graphed on the x axis (e.g. 'ERT', 'SCET', 'SCLK');
+        the matching lowercase row column supplies each point's x value
+
+    Returns
+    -------
+    dict
+        The series structure ready for write_series_file
+
+    Notes
+    -----
+    Point x values are the raw row time values passed through
+    coerce_numeric (numeric strings like SCLK become floats; time strings
+    pass through unchanged) - no time format conversion is applied.
+    """
+    time_col = time_domain.lower()
+    series_list = []
+
+    dn_eus_by_telem = {}
+    for req in telem_requests:
+        dn_eus_by_telem.setdefault(req['telem_id'], set()).add(req['dn_eu'])
+
+    seen_telem_series = set()
+    for req in telem_requests:
+        key = (req['telem_id'], req['dn_eu'])
+        if key in seen_telem_series:
+            continue
+        seen_telem_series.add(key)
+        name = req['telem_id']
+        if len(dn_eus_by_telem[name]) > 1:
+            name = f"{name} ({req['dn_eu']})"
+        value_col = 'dn' if req['dn_eu'] == 'DN' else 'eu'
+        data = []
+        for row in telem_rows_by_datapath.get(req['datapath'], []):
+            if row.get('channel_id') != req['telem_id']:
+                continue
+            raw = row.get(time_col)
+            if raw in (None, ''):
+                continue
+            data.append((coerce_numeric(raw), coerce_numeric(row.get(value_col))))
+        data.sort(key=lambda point: point[0])
+        series_list.append({'name': name, 'series_type': 'HORIZONTAL', 'data': data})
+
+    event_points_by_name = {}
+    for req in event_requests:
+        for row in event_results.get(req['key'], []):
+            name = req['event_name'] or row.get('name') or 'UNKNOWN'
+            raw = row.get(time_col)
+            if raw in (None, ''):
+                continue
+            event_points_by_name.setdefault(name, set()).add(
+                (coerce_numeric(raw), row.get('message') or name))
+
+    for name, points in event_points_by_name.items():
+        series_list.append({
+            'name': name,
+            'series_type': 'VERTICAL',
+            'data': sorted(points, key=lambda point: point[0]),
+        })
+
+    for i, series in enumerate(series_list):
+        series['color'] = SERIES_COLOR_PALETTE[i % len(SERIES_COLOR_PALETTE)]
+
+    return {'telem_series': {'timetype': time_domain, 'series': series_list}}
