@@ -26,6 +26,12 @@ ARITIES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def fast_telemetry_polling(monkeypatch):
+    """Drop the verify_wait_telemetry poll-interval delay for tests."""
+    monkeypatch.setattr(steps, 'TELEMETRY_POLL_INTERVAL', 0)
+
+
 def prediction(uuid="A", condition="EQUAL", values=(1,), **overrides):
     result = {
         "telem_uuid": uuid,
@@ -1154,3 +1160,190 @@ def test_build_telem_series_assigns_palette_colors():
     assert colors[:10] == steps.SERIES_COLOR_PALETTE
     assert colors[10] == steps.SERIES_COLOR_PALETTE[0]
     assert colors[11] == steps.SERIES_COLOR_PALETTE[1]
+
+
+#################################################### EVR verification ####################################################
+
+def evr_prediction(condition='EXISTS', **overrides):
+    result = {
+        'verification_condition': condition,
+        'data_path': 'ops/flight/datapath1',
+    }
+    result.update(overrides)
+    return result
+
+
+def evr_record(name='EVT_1'):
+    return {'name': name, 'level': 'ACTIVITY_LO',
+            'ert': '2026-002T03:05:00.000'}
+
+
+def final_evr_result(*args, **kwargs):
+    return list(steps.verify_wait_evr(*args, **kwargs))[-1]
+
+
+@pytest.mark.parametrize('condition', ['EXISTS', 'DOES_NOT_EXIST'])
+def test_evr_predict_validation_accepts_conditions(condition):
+    steps.check_evr_predict(evr_prediction(condition=condition))
+
+
+def test_evr_predict_validation_accepts_condition_only():
+    # Only verification_condition is required; every other field is an
+    # optional provider-specific filter criterion
+    steps.check_evr_predict({'verification_condition': 'EXISTS'})
+
+
+@pytest.mark.parametrize('overrides', [
+    {'verification_condition': 'RECORD'},
+    {'verification_condition': None},
+    {'verification_condition': 'exists'},
+])
+def test_evr_predict_validation_rejects_invalid(overrides):
+    with pytest.raises(steps.InputError):
+        steps.check_evr_predict(evr_prediction(**overrides))
+
+
+def test_evaluate_evr_exists_with_matches_passes():
+    predict = evr_prediction()
+    records = [evr_record('A'), evr_record('B')]
+
+    result = steps.evaluate_evr_condition(records, predict, False)
+
+    assert result == {
+        'predict': predict,
+        'verification_status': 'PASS',
+        'data_present': True,
+        'match_count': 2,
+        'evr_details': records[0],
+    }
+
+
+def test_evaluate_evr_does_not_exist_with_matches_fails():
+    predict = evr_prediction(condition='DOES_NOT_EXIST')
+
+    result = steps.evaluate_evr_condition([evr_record()], predict, False)
+
+    assert result['verification_status'] == 'FAIL'
+    assert result['data_present'] is True
+    assert result['match_count'] == 1
+
+
+@pytest.mark.parametrize('condition,expected', [
+    ('EXISTS', 'FAIL'), ('DOES_NOT_EXIST', 'PASS')])
+def test_evaluate_evr_no_matches_at_timeout(condition, expected):
+    result = steps.evaluate_evr_condition(
+        [], evr_prediction(condition=condition), True)
+
+    assert result['verification_status'] == expected
+    assert result['data_present'] is False
+    assert result['match_count'] == 0
+    assert result['evr_details'] is None
+
+
+@pytest.mark.parametrize('condition', ['EXISTS', 'DOES_NOT_EXIST'])
+def test_evaluate_evr_no_matches_mid_window_pending(condition):
+    result = steps.evaluate_evr_condition(
+        [], evr_prediction(condition=condition), False)
+
+    assert result['verification_status'] == 'PENDING'
+
+
+def test_evr_stream_validation_is_lazy_and_precedes_polling(clock):
+    iterator = steps.verify_wait_evr(
+        evr_prediction(verification_condition='BAD'), None)
+    with pytest.raises(steps.InputError):
+        next(iterator)
+
+
+def test_evr_stream_callback_receives_predict(scripted_callback):
+    provider = scripted_callback((0, [evr_record()]))
+    predict = evr_prediction()
+
+    list(steps.verify_wait_evr(predict, provider.callback,
+                               start_time=START, timeout=TIMEOUT))
+
+    spec, timeout, lookback, start_time, return_on = provider.calls[0]
+    assert spec == predict
+    assert timeout == TIMEOUT
+    assert lookback == 0
+    assert start_time == START
+    assert return_on == steps.ReturnOn.ANY
+
+
+def test_evr_stream_exists_passes_on_match(scripted_callback):
+    provider = scripted_callback(
+        (0, []),
+        (1, [evr_record()]),
+    )
+    predict = evr_prediction()
+
+    results = list(steps.verify_wait_evr(
+        predict, provider.callback, start_time=START, timeout=TIMEOUT))
+
+    assert [r['predict_result']['verification_status']
+            for r in results] == ['PENDING', 'PASS']
+    assert results[-1]['complete'] is True
+    predict_result = results[-1]['predict_result']
+    assert predict_result['evr_details']['name'] == 'EVT_1'
+    assert predict_result['match_count'] == 1
+
+
+def test_evr_stream_exists_fails_at_deadline(scripted_callback):
+    provider = scripted_callback((0, []), (20, []))
+    predict = evr_prediction()
+
+    results = list(steps.verify_wait_evr(
+        predict, provider.callback, start_time=START, timeout=TIMEOUT))
+
+    assert [r['predict_result']['verification_status']
+            for r in results] == ['PENDING', 'FAIL']
+    assert results[-1]['query_timeout'] is True
+    assert results[-1]['complete'] is True
+
+
+def test_evr_stream_does_not_exist_fails_on_match(scripted_callback):
+    provider = scripted_callback((0, [evr_record()]))
+    predict = evr_prediction(condition='DOES_NOT_EXIST')
+
+    results = list(steps.verify_wait_evr(
+        predict, provider.callback, start_time=START, timeout=TIMEOUT))
+
+    assert len(results) == 1
+    assert results[0]['predict_result']['verification_status'] == 'FAIL'
+    assert results[0]['complete'] is True
+
+
+def test_evr_stream_does_not_exist_passes_at_deadline(scripted_callback):
+    provider = scripted_callback((0, []), (1, []), (20, []))
+    predict = evr_prediction(condition='DOES_NOT_EXIST')
+
+    results = list(steps.verify_wait_evr(
+        predict, provider.callback, start_time=START, timeout=TIMEOUT))
+
+    assert [r['predict_result']['verification_status']
+            for r in results] == ['PENDING', 'PENDING', 'PASS']
+    assert results[-1]['query_timeout'] is True
+    assert results[-1]['complete'] is True
+
+
+def test_evr_stream_snapshots_are_isolated_from_provider_mutation(clock):
+    shared_result = [evr_record()]
+
+    def provider(spec, timeout, lookback, start_time, return_on):
+        return shared_result
+
+    results = list(steps.verify_wait_evr(
+        evr_prediction(), provider, start_time=START, timeout=TIMEOUT))
+
+    shared_result.clear()
+    assert results[0]['evrs'] == [evr_record()]
+    assert results[0]['predict_result']['evr_details'] == evr_record()
+
+
+def test_evr_stream_callback_exception_propagates(clock):
+    def provider(spec, timeout, lookback, start_time, return_on):
+        raise RuntimeError('provider down')
+
+    with pytest.raises(RuntimeError):
+        list(steps.verify_wait_evr(
+            evr_prediction(), provider, start_time=START, timeout=TIMEOUT))

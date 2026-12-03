@@ -17,6 +17,7 @@ from enum import Enum
 import json
 import os
 import sys
+import time
 from ing_lib.logs import get_logger
 logger = get_logger(__name__)
 
@@ -48,6 +49,11 @@ _DOY_TIME_FORMATS = ('%Y-%jT%H:%M:%S.%f', '%Y-%jT%H:%M:%S')
 # The fixed base structure of the Ingenium input/output 'states' section
 _STATES_BASE_KEYS = ('variables', 'channel_variables',
                      'manual_input_variables', 'mil_1553_variables')
+
+# Seconds slept between polls inside verify_wait_telemetry (the first poll is
+# immediate). Steps needing a different cadence can adjust this module
+# constant before iterating.
+TELEMETRY_POLL_INTERVAL = 1.0
 
 # matplotlib tab10 palette (hex; no matplotlib dependency) used when assigning
 # colors to series built for series.json output
@@ -487,8 +493,10 @@ def verify_wait_telemetry(query: list, telemetry_query_func: callable, start_tim
     -----
     This function returns an iterator, not a final-result dictionary. Validation
     and default start-time capture occur on first iteration. Exceptions propagate
-    during iteration. Polling pauses between iterations and no updates are emitted
-    while the synchronous provider is blocked. Closing the iterator stops polling.
+    during iteration. Polls after the first are spaced by the module constant
+    TELEMETRY_POLL_INTERVAL (adjust it before iterating to change cadence), and
+    no updates are emitted while the synchronous provider is blocked. Closing
+    the iterator stops polling.
     On normal completion, the last yielded snapshot is final; exhaustion returns
     no additional result. Exceptions or early closure may leave only partial results.
 
@@ -535,7 +543,14 @@ def verify_wait_telemetry(query: list, telemetry_query_func: callable, start_tim
 
     time_out_time = query_end_time + timedelta(seconds=_TELEMETRY_QUERY_MARGIN)
 
+    first_poll = True
     while not query_timeout and not query_complete:
+
+        # Space out repeated polls so tight iteration cannot hammer the provider
+        if first_poll:
+            first_poll = False
+        else:
+            time.sleep(TELEMETRY_POLL_INTERVAL)
 
         # Query all the channels returning on collection of any data
         telem_results = telemetry_query_func(channels_to_query, timeout, lookback, start_time, ReturnOn.ANY)
@@ -779,6 +794,210 @@ def evaluate_verify_condition(telemetry, predict, query_timeout):
     msg = f'Evaluated predict for {telem_uuid} {result["actual_value"]} {operator} {verification_values} - setting verification status to {result["verification_status"]}'
     logger.info(msg)
     return result
+
+
+def check_evr_predict(predict: dict) -> None:
+    """
+    This function checks the provided EVR predict to ensure it is well formed
+
+    Parameters
+    ----------
+    predict: dict
+        An EVR predict dictionary. Only 'verification_condition' is
+        required - every other field (e.g. data_path, names, levels,
+        event_id, message_contains) is a provider-specific filter criterion
+        consumed by the caller's evr_query_func and is not validated here.
+
+        Example:
+                        {'verification_condition': 'EXISTS',
+                        'data_path': 'ops/flight/datapath1',
+                        'names': 'ELEC_001_INIT',
+                        'levels': 'ACTIVITY_LO',
+                        'event_id': '42',
+                        'message_contains': 'init complete'}
+    Returns
+    -------
+
+    Raises
+    ------
+    InputError
+        If the predict carries an unknown 'verification_condition'
+    """
+
+    # Check the Verification Condition
+    if predict.get('verification_condition') not in ['EXISTS', 'DOES_NOT_EXIST']:
+        msg = f'Unknown EVR Verification Condition: {predict.get("verification_condition")}. Allowable values: EXISTS or DOES_NOT_EXIST.'
+        logger.error(msg)
+        raise InputError(msg)
+
+
+def evaluate_evr_condition(evrs, predict, query_timeout):
+    """
+    This function evaluates a list of EVR records matching a predict's filter
+    against the predict's existence condition.
+
+    Parameters
+    ----------
+    evrs: list
+        List of EVR record objects matching the predict's filter, earliest
+        first. The last element is the most recent.
+    predict: dict
+        A dictionary containing the verification condition (EXISTS or
+        DOES_NOT_EXIST) and provider-specific filter fields
+    query_timeout: bool
+        Whether the query has timed out (existence evaluation is only
+        conclusive at the deadline for both conditions)
+    Returns
+    -------
+    result: dict
+        Dictionary containing the results
+    """
+
+    # Create a dictionary to captures the results (starting with the predicts)
+    result = {'predict': predict,
+              'verification_status': None,
+              'data_present': False,
+              'match_count': 0,
+              'evr_details': None}
+
+    verification_condition = predict['verification_condition']
+
+    # Matching EVRs were found within the query window
+    if evrs:
+        result['data_present'] = True
+        result['match_count'] = len(evrs)
+        result['evr_details'] = evrs[0]
+
+        if verification_condition == 'EXISTS':
+            result['verification_status'] = 'PASS'
+        else:
+            # DOES_NOT_EXIST - a matching EVR was found when none was expected
+            result['verification_status'] = 'FAIL'
+
+        msg = (f'Found {result["match_count"]} EVR(s) matching predict. '
+               f'Verification Type: {verification_condition} '
+               f'Result: {result["verification_status"]}')
+        logger.info(msg)
+        return result
+
+    # No matching EVRs - the outcome depends on whether the window has closed
+    if query_timeout:
+        result['verification_status'] = ('FAIL' if verification_condition == 'EXISTS'
+                                         else 'PASS')
+        msg = (f'No EVRs matching predict located within time range. '
+               f'Verification Type: {verification_condition} '
+               f'Result: {result["verification_status"]}')
+        logger.info(msg)
+        return result
+
+    result['verification_status'] = 'PENDING'
+    return result
+
+
+def verify_wait_evr(predict: dict, evr_query_func: callable, start_time: datetime = None, timeout: int = 60, lookback: int = 0) -> Iterator[dict]:
+    """
+    This function will query for EVRs matching a single predict's filter and
+    evaluate them against the predict's existence condition
+    Parameters
+    ----------
+    predict: dict
+        An EVR predict dictionary. Only 'verification_condition' is
+        required; every other field is a provider-specific filter criterion
+        passed through to evr_query_func.
+        Example:
+                        {'verification_condition': 'EXISTS',
+                        'data_path': 'ops/flight/datapath1',
+                        'names': 'ELEC_001_INIT',
+                        'levels': 'ACTIVITY_LO',
+                        'event_id': '42',
+                        'message_contains': 'init complete'}
+    evr_query_func: callable
+        A function that queries for EVR records matching the predict's
+        filter. It is called once per poll with the predict dict and must
+        return the matching EVR records as a list, earliest first.
+        Use functools.partial to pass any other required arguments to your
+        query function (e.g. session_id).
+    start_time: datetime object
+        The start time of the query (use now if not provided)
+    timeout: int
+        How much time to look for the EVRs, from the start_time, before giving up (default 60)
+    lookback: int
+        How much time to "look back" from the start_time for the EVRs (default 0)
+    Yields
+    ------
+    results: dict
+        Independent deep-copied snapshots after each evaluated poll, including
+        unchanged polls and the terminal poll. Each snapshot contains:
+        predict_result: The evaluated predict result (see
+            evaluate_evr_condition).
+        evrs: The latest matching EVR records, earliest first.
+        complete: True when the prediction is terminal, not necessarily PASS.
+        query_timeout: Whether the post-poll timeout check reached the deadline.
+
+    Notes
+    -----
+    This function returns an iterator, not a final-result dictionary. Validation
+    and default start-time capture occur on first iteration. Exceptions propagate
+    during iteration. Polls after the first are spaced by the module constant
+    TELEMETRY_POLL_INTERVAL (adjust it before iterating to change cadence), and
+    no updates are emitted while the synchronous provider is blocked. Closing
+    the iterator stops polling.
+    On normal completion, the last yielded snapshot is final; exhaustion returns
+    no additional result. Exceptions or early closure may leave only partial results.
+
+    Examples
+    --------
+    for result in verify_wait_evr(predict, evr_query_func):
+        process_update(result)
+    """
+
+    # Validate the predict (will raise exception)
+    check_evr_predict(predict)
+
+    # Set the boundaries of the query
+    if start_time is None:
+        start_time = datetime.now(timezone.utc)
+
+    time_out_time = start_time + timedelta(seconds=timeout + _TELEMETRY_QUERY_MARGIN)
+
+    # Query until the EVR predict resolves or the deadline passes
+    complete = False
+    query_timeout = False
+
+    first_poll = True
+    while not query_timeout and not complete:
+
+        # Space out repeated polls so tight iteration cannot hammer the provider
+        if first_poll:
+            first_poll = False
+        else:
+            time.sleep(TELEMETRY_POLL_INTERVAL)
+
+        # Query the EVR records matching this predict's filter
+        evrs = evr_query_func(predict, timeout, lookback, start_time, ReturnOn.ANY)
+
+        # If the timeout is in the past - set query_timeout to True
+        # This feeds into the evaluation of EXISTS and DOES_NOT_EXIST conditions
+        # It will also abort the loop in cases of timeouts
+        query_timeout = datetime.now(timezone.utc) >= time_out_time
+
+        # Evaluate the records against the predict
+        predict_result = evaluate_evr_condition(evrs, predict, query_timeout)
+        status = predict_result['verification_status']
+
+        # Check if the predict has resolved:
+        # - DOES_NOT_EXIST: terminal on FAIL (a match was found) or PASS
+        #   (no match by the deadline)
+        # - EXISTS: terminal on PASS or ERROR, or on FAIL at the deadline
+        if predict['verification_condition'] == 'DOES_NOT_EXIST':
+            complete = status in ['PASS', 'FAIL', 'ERROR']
+        else:
+            complete = status in ['PASS', 'ERROR'] or (query_timeout and status == 'FAIL')
+
+        yield {'predict_result': deepcopy(predict_result),
+               'evrs': deepcopy(evrs),
+               'complete': complete,
+               'query_timeout': query_timeout}
 
 
 def get_telem_prior_value(input_dict, telem_name):
